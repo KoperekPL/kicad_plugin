@@ -24,6 +24,7 @@ import traceback
 
 import pcbnew
 import wx
+import wx.grid
 
 try:
     from . import csv_parser as cp
@@ -31,7 +32,7 @@ except ImportError:  # allows "import plugin" when the folder is on sys.path
     import csv_parser as cp  # type: ignore
 
 PLUGIN_NAME = "Trace Width from CSV"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 SAMPLE_CSV = os.path.join(PLUGIN_DIR, "sample_table.csv")
 ICON_FILE = os.path.join(PLUGIN_DIR, "icon.png")
@@ -39,6 +40,7 @@ ICON_DARK_FILE = os.path.join(PLUGIN_DIR, "icon_dark.png")
 CONFIG_SUBDIR = "trace_width_from_csv"
 
 _WINDOW = None  # the single modeless window instance
+_ADDED_WIDTHS = {}  # board file -> track widths (IU) this plugin inserted into the predefined list
 
 
 # ===========================================================================
@@ -265,18 +267,26 @@ def selection_signature(board):
         return None
 
 
-def set_routing_track_width(board, width_mm: float) -> str:
+def set_routing_track_width(board, width_mm: float, quiet: bool = False) -> str:
     """Add width to the predefined track widths and make it the active routing width.
 
-    m_TrackWidthList[0] is reserved for the netclass width, so the new value
-    is inserted (sorted) after it and selected with SetTrackWidthIndex().
+    m_TrackWidthList[0] is reserved for the netclass width, so the new value is
+    inserted (sorted) after it and selected with SetTrackWidthIndex(). Widths
+    that this plugin added earlier (and that are not the new one) are removed
+    again, so auto-apply does not flood the list; user-defined widths are kept.
     """
     width_iu = from_mm(width_mm)
     bds = board.GetDesignSettings()
     vec = bds.m_TrackWidthList
     values = [int(v) for v in vec]
     head = values[:1] if values else [0]
-    rest = sorted({v for v in values[1:] if v > 0} | {width_iu})
+    existing = {v for v in values[1:] if v > 0}
+    added = _ADDED_WIDTHS.setdefault(str(board.GetFileName()), set())
+    removable = added - {width_iu}
+    if width_iu not in existing:
+        added.add(width_iu)
+    added -= removable
+    rest = sorted((existing - removable) | {width_iu})
     new = head + rest
     if new != values:
         vec.clear()
@@ -299,13 +309,40 @@ def set_routing_track_width(board, width_mm: float) -> str:
         pcbnew.Refresh()
     except Exception:
         pass
-    msg = ("Routing width set to %.3f mm (%.1f mil), predefined size #%d. Press X to route. "
-           "Save the board to keep the new predefined width."
-           % (width_mm, cp.mm_to_mil(width_mm), index))
+    if quiet:
+        msg = "Routing width -> %.3f mm (%.1f mil). Press X to route." % (width_mm, cp.mm_to_mil(width_mm))
+    else:
+        msg = ("Routing width set to %.3f mm (%.1f mil), predefined size #%d. Press X to route. "
+               "Save the board to keep the new predefined width."
+               % (width_mm, cp.mm_to_mil(width_mm), index))
     if actual is not None and abs(actual - to_mm(width_iu)) > 1e-6:
         msg += (" Warning: KiCad reports the current width as %.3f mm - check the track-width "
                 "drop-down on the toolbar." % actual)
     return msg
+
+
+def collect_board_nets(board) -> dict:
+    """net name -> sorted list of (ref, pin) for every pad on the board."""
+    nets = {}
+    for fp in board.GetFootprints():
+        ref = str(fp.GetReference())
+        for pad in fp.Pads():
+            net = str(pad.GetNetname() or "")
+            if not net:
+                continue
+            number = ""
+            for name in ("GetNumber", "GetName"):
+                fn = getattr(pad, name, None)
+                if fn is not None:
+                    try:
+                        number = str(fn())
+                        break
+                    except Exception:
+                        continue
+            nets.setdefault(net, []).append((ref, number))
+    for pads in nets.values():
+        pads.sort(key=lambda rp: (_natural_key(rp[0]), _natural_key(rp[1])))
+    return nets
 
 
 # ---- netclass helpers (APIs differ between 7/8 and 9/10) -------------------
@@ -356,7 +393,17 @@ def _assign_net(ns, net_name, class_name) -> bool:
     return False
 
 
-def create_or_update_netclass(board, class_name: str, width_mm: float, net_name: str):
+def sync_netclasses(board):
+    ns = board.GetDesignSettings().m_NetSettings
+    for fn in (lambda: ns.ClearAllCaches(), lambda: ns.RecomputeEffectiveNetclasses(),
+               lambda: board.SynchronizeNetsAndNetClasses(False)):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def create_or_update_netclass(board, class_name: str, width_mm: float, net_name: str, sync: bool = True):
     """Best-effort netclass creation + net assignment. Returns (ok, message)."""
     width_iu = from_mm(width_mm)
     bds = board.GetDesignSettings()
@@ -369,12 +416,10 @@ def create_or_update_netclass(board, class_name: str, width_mm: float, net_name:
     if created and not _add_netclass(ns, class_name, nc):
         return False, "This KiCad version did not accept a new netclass from Python."
     assigned = _assign_net(ns, net_name, class_name)
-    for fn in (lambda: ns.ClearAllCaches(), lambda: ns.RecomputeEffectiveNetclasses(),
-               lambda: board.SynchronizeNetsAndNetClasses(False)):
-        try:
-            fn()
-        except Exception:
-            pass
+    if not sync:
+        return assigned, ("%s -> %s" % (net_name, class_name)) if assigned else \
+            ("could not assign net %s" % net_name)
+    sync_netclasses(board)
     effective = None
     try:
         net = board.FindNet(net_name)
@@ -460,6 +505,356 @@ class NetclassDialog(wx.Dialog):
         return self.txt_name.GetValue().strip(), self._widths[self.radio.GetSelection()]
 
 
+class BulkNetclassDialog(wx.Dialog):
+    """Confirms 'apply all as netclasses' and asks which layer width to use."""
+
+    def __init__(self, parent, count, prefix):
+        super().__init__(parent, title="Apply widths as netclasses")
+        s = wx.BoxSizer(wx.VERTICAL)
+        txt = wx.StaticText(self, label=(
+            "%d net(s) with a current or width will each get their own netclass '%s<net>' with "
+            "the recommended track width.\nKiCad then uses that width automatically when you "
+            "route from those nets (toolbar width set to 'use netclass values'), even with this "
+            "window closed.\n\nPin-specific rows cannot be netclasses - use auto-set for them."
+            % (count, prefix)))
+        txt.Wrap(460)
+        s.Add(txt, 0, wx.ALL, 10)
+        self.radio = wx.RadioBox(self, label="Netclass track width",
+                                 choices=["Outer-layer width (power routed on top/bottom)",
+                                          "Inner-layer width (safe on every layer, much wider)"],
+                                 majorDimension=1, style=wx.RA_SPECIFY_COLS)
+        s.Add(self.radio, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+        s.Add(self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, 10)
+        self.SetSizerAndFit(s)
+
+    def use_inner(self) -> bool:
+        return self.radio.GetSelection() == 1
+
+
+class OverviewPanel(wx.Panel):
+    """Board overview: every net (and pin-specific entry) with its computed widths.
+
+    Current / Outer / Inner cells are editable; edits are stored per board and
+    take priority over the CSV table. Empty a cell to remove the edit.
+    """
+    COLS = ("Item", "Pads / net", "Current [A]", "Outer [mm]", "Inner [mm]", "Source / method")
+    EDIT_FIELDS = {2: "current_a", 3: "outer_mm", 4: "inner_mm"}
+
+    def __init__(self, parent, owner):
+        super().__init__(parent)
+        self.owner = owner           # TraceWidthWindow (tables, settings, overrides, store)
+        self.rows = []               # list of dicts shown in the grid
+        self.extra_pins = set()      # (ref, pin) rows added from the selection this session
+        self.shown = []              # rows currently visible (after filter)
+        self._filling = False
+        s = wx.BoxSizer(wx.VERTICAL)
+
+        top = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_reload = wx.Button(self, label="Recalculate")
+        self.chk_only = wx.CheckBox(self, label="Only items with a current / width")
+        self.txt_filter = wx.SearchCtrl(self, size=wx.Size(170, -1))
+        self.txt_filter.SetDescriptiveText("Filter (net, ref)")
+        top.Add(self.btn_reload, 0, wx.RIGHT, 10)
+        top.Add(self.chk_only, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+        top.AddStretchSpacer()
+        top.Add(self.txt_filter, 0, wx.ALIGN_CENTER_VERTICAL)
+        s.Add(top, 0, wx.EXPAND | wx.ALL, 6)
+
+        self.grid = wx.grid.Grid(self)
+        self.grid.CreateGrid(0, len(self.COLS))
+        for i, name in enumerate(self.COLS):
+            self.grid.SetColLabelValue(i, name)
+        for i, w in enumerate((150, 90, 85, 85, 85, 320)):
+            self.grid.SetColSize(i, w)
+        self.grid.SetRowLabelSize(0)
+        self.grid.SetSelectionMode(wx.grid.Grid.GridSelectRows)
+        self.grid.EnableDragRowSize(False)
+        s.Add(self.grid, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 6)
+
+        hint = wx.StaticText(self, label=(
+            "Edit Current / Outer / Inner directly (yellow = edited, empty cell = back to CSV value). "
+            "Double-click Item to set that width as routing width."))
+        hint.SetForegroundColour(wx.SystemSettings.GetColour(wx.SYS_COLOUR_GRAYTEXT))
+        s.Add(hint, 0, wx.EXPAND | wx.ALL, 6)
+
+        btns = wx.WrapSizer(wx.HORIZONTAL)
+        self.btn_route = wx.Button(self, label="Route with selected row")
+        self.btn_add_pad = wx.Button(self, label="Add selected pad as row")
+        self.btn_reset = wx.Button(self, label="Clear edits of selected rows")
+        self.btn_netclass = wx.Button(self, label="Apply all as netclasses...")
+        self.btn_export = wx.Button(self, label="Export CSV...")
+        for b in (self.btn_route, self.btn_add_pad, self.btn_reset, self.btn_netclass, self.btn_export):
+            btns.Add(b, 0, wx.RIGHT | wx.BOTTOM, 6)
+        s.Add(btns, 0, wx.LEFT | wx.RIGHT, 6)
+        self.lbl_info = wx.StaticText(self, label="")
+        s.Add(self.lbl_info, 0, wx.EXPAND | wx.ALL, 6)
+        self.SetSizer(s)
+
+        self.btn_reload.Bind(wx.EVT_BUTTON, lambda e: self.reload())
+        self.chk_only.Bind(wx.EVT_CHECKBOX, self._on_only)
+        self.txt_filter.Bind(wx.EVT_TEXT, lambda e: self.fill())
+        self.grid.Bind(wx.grid.EVT_GRID_CELL_CHANGED, self._on_cell_changed)
+        self.grid.Bind(wx.grid.EVT_GRID_CELL_LEFT_DCLICK, self._on_dclick)
+        self.btn_route.Bind(wx.EVT_BUTTON, lambda e: self._route_row(self._selected_rows()[:1]))
+        self.btn_add_pad.Bind(wx.EVT_BUTTON, self._on_add_pad)
+        self.btn_reset.Bind(wx.EVT_BUTTON, self._on_reset)
+        self.btn_netclass.Bind(wx.EVT_BUTTON, self._on_netclass)
+        self.btn_export.Bind(wx.EVT_BUTTON, self._on_export)
+
+    # -- data ----------------------------------------------------------------
+    def reload(self):
+        """Rebuild the row list from the board and recompute every row."""
+        o = self.owner
+        board = pcbnew.GetBoard()
+        self.rows = []
+        if board is None:
+            self.fill()
+            return
+        o.ensure_board_overrides(board)
+        self.chk_only.SetValue(o.settings.overview_only_matched)
+        nets = collect_board_nets(board)
+        tables, ov = o.tables, o.overrides
+        pads_by_ref = {}
+        for net, pads in nets.items():
+            for ref, pin in pads:
+                pads_by_ref.setdefault(ref.upper(), []).append((ref, pin, net))
+            self.rows.append({"key": cp.BoardOverrides.key_net(net), "kind": "net", "ref": "",
+                              "pin": "", "net": net, "label": net,
+                              "pads": "%d pad%s" % (len(pads), "" if len(pads) == 1 else "s")})
+        # ref-wide rows (CSV "Ref,*" entries or edits)
+        refs = {k for k in tables.ref_entries} | {k[4:] for k in ov.items if k.startswith("ref:")}
+        for ref_u in sorted(refs):
+            pads = pads_by_ref.get(ref_u)
+            if pads:
+                self.rows.append({"key": cp.BoardOverrides.key_ref(pads[0][0]), "kind": "ref",
+                                  "ref": pads[0][0], "pin": "", "net": "",
+                                  "label": "%s (all pins)" % pads[0][0], "pads": "%d pads" % len(pads)})
+        # pin rows (CSV Ref+Pin entries, edits, or added from selection)
+        wanted = set(tables.pin_entries) | {tuple(k[4:].split(":", 1)) for k in ov.items
+                                            if k.startswith("pin:")} | \
+            {(r.upper(), p.upper()) for r, p in self.extra_pins}
+        for ref_u, pin_u in sorted(wanted):
+            for ref, pin, net in pads_by_ref.get(ref_u, []):
+                if pin.upper() == pin_u:
+                    self.rows.append({"key": cp.BoardOverrides.key_pin(ref, pin), "kind": "pin",
+                                      "ref": ref, "pin": pin, "net": net,
+                                      "label": "%s pin %s" % (ref, pin), "pads": net})
+                    break
+        self.recompute_all()
+
+    def recompute_all(self):
+        o = self.owner
+        for r in self.rows:
+            if r["kind"] == "net":
+                edit = o.overrides.get(r["key"])
+                rec = cp.compute_recommendation(o.tables, o.settings, net=r["net"], edit=edit)
+            elif r["kind"] == "ref":
+                edit = o.overrides.get(r["key"])
+                rec = cp.compute_recommendation(o.tables, o.settings, ref=r["ref"], pin="*", edit=edit)
+            else:
+                edit = o.overrides.for_item(r["ref"], r["pin"], r["net"])
+                rec = cp.compute_recommendation(o.tables, o.settings, r["ref"], r["pin"], r["net"], edit=edit)
+            r["rec"] = rec
+            r["edit"] = o.overrides.get(r["key"])
+        kind_order = {"pin": 0, "ref": 1, "net": 2}
+        self.rows.sort(key=lambda r: (0 if r["rec"].matched else 1, -(r["rec"].current_a or 0),
+                                      kind_order[r["kind"]], _natural_key(r["label"])))
+        self.fill()
+
+    def _visible(self):
+        flt = self.txt_filter.GetValue().strip().upper()
+        out = []
+        for r in self.rows:
+            if self.chk_only.GetValue() and not r["rec"].matched and r["kind"] == "net":
+                continue
+            if flt and flt not in r["label"].upper() and flt not in r["pads"].upper():
+                continue
+            out.append(r)
+        return out
+
+    def fill(self):
+        self._filling = True
+        try:
+            g = self.grid
+            vis = self.shown = self._visible()
+            g.ClearGrid()
+            if g.GetNumberRows():
+                g.DeleteRows(0, g.GetNumberRows())
+            g.AppendRows(len(vis))
+            edited_bg = wx.Colour(0xFF, 0xF2, 0xB3)
+            normal_bg = g.GetDefaultCellBackgroundColour()
+            normal_fg = g.GetDefaultCellTextColour()
+            for i, r in enumerate(vis):
+                rec, edit = r["rec"], r["edit"]
+                vals = [r["label"], r["pads"],
+                        "" if rec.current_a is None else "%g" % rec.current_a,
+                        "" if rec.outer.width_mm is None else "%.3f" % rec.outer.width_mm,
+                        "" if rec.inner.width_mm is None else "%.3f" % rec.inner.width_mm,
+                        "%s | out: %s | in: %s" % (rec.current_source, rec.outer.method, rec.inner.method)
+                        if rec.matched else rec.current_source]
+                for c, v in enumerate(vals):
+                    g.SetCellValue(i, c, v)
+                    g.SetReadOnly(i, c, c not in self.EDIT_FIELDS)
+                    is_edit = c in self.EDIT_FIELDS and edit is not None and \
+                        getattr(edit, self.EDIT_FIELDS[c]) is not None
+                    g.SetCellBackgroundColour(i, c, edited_bg if is_edit else normal_bg)
+                    # dark-theme safe: dark text on the yellow edit background
+                    g.SetCellTextColour(i, c, wx.Colour(0, 0, 0) if is_edit else normal_fg)
+                    if c in self.EDIT_FIELDS:
+                        g.SetCellAlignment(i, c, wx.ALIGN_RIGHT, wx.ALIGN_CENTRE)
+            g.ForceRefresh()
+        finally:
+            self._filling = False
+        n_match = sum(1 for r in self.rows if r["rec"].matched)
+        self.lbl_info.SetLabel("%d item(s), %d with a current/width, %d edited." % (
+            len(self.rows), n_match, len(self.owner.overrides.items)))
+
+    def _selected_rows(self):
+        g = self.grid
+        rows = set(g.GetSelectedRows())
+        for tl, br in zip(g.GetSelectionBlockTopLeft(), g.GetSelectionBlockBottomRight()):
+            rows.update(range(tl.GetRow(), br.GetRow() + 1))
+        if not rows and g.GetGridCursorRow() >= 0:
+            rows = {g.GetGridCursorRow()}
+        return [self.shown[i] for i in sorted(rows) if 0 <= i < len(self.shown)]
+
+    # -- events --------------------------------------------------------------
+    def _on_only(self, evt):
+        self.owner.settings.overview_only_matched = self.chk_only.GetValue()
+        self.owner.save_settings()
+        self.fill()
+
+    def _on_cell_changed(self, evt):
+        if self._filling:
+            return
+        row, col = evt.GetRow(), evt.GetCol()
+        if col not in self.EDIT_FIELDS or not (0 <= row < len(self.shown)):
+            return
+        r = self.shown[row]
+        text = self.grid.GetCellValue(row, col).strip()
+        try:
+            value = None if text == "" else cp.parse_number(text)
+            if value is not None and (value < 0 or (value == 0 and col != 2)):
+                raise ValueError
+        except ValueError:
+            wx.CallAfter(self.recompute_all)
+            self.lbl_info.SetLabel("'%s' is not a valid number." % text)
+            return
+        self.owner.overrides.set_field(r["key"], self.EDIT_FIELDS[col], value)
+        self.owner.save_overrides()
+        wx.CallAfter(self._after_edit)
+
+    def _after_edit(self):
+        self.recompute_all()
+        self.owner.recompute()
+
+    def _on_dclick(self, evt):
+        if evt.GetCol() in self.EDIT_FIELDS:
+            evt.Skip()                    # normal in-place editing
+            return
+        if 0 <= evt.GetRow() < len(self.shown):
+            self._route_row([self.shown[evt.GetRow()]])
+
+    def _route_row(self, rows):
+        if not rows:
+            return
+        rec = rows[0]["rec"]
+        layer = rec.inner if self.owner.settings.auto_layer == "inner" else rec.outer
+        if layer.width_mm is None:
+            layer = rec.outer if layer is rec.inner else rec.inner
+        if layer.width_mm is None:
+            self.lbl_info.SetLabel("This row has no width.")
+            return
+        board = pcbnew.GetBoard()
+        try:
+            self.lbl_info.SetLabel("%s: %s" % (rows[0]["label"], set_routing_track_width(board, layer.width_mm, quiet=True)))
+        except Exception:
+            self.lbl_info.SetLabel(traceback.format_exc(limit=2))
+
+    def _on_add_pad(self, evt):
+        info = self.owner.info
+        if not info or info.get("kind") != "pad":
+            self.lbl_info.SetLabel("Select one pad in the PCB Editor first (see Inspect tab).")
+            return
+        self.extra_pins.add((info["ref"], info["pin"]))
+        self.reload()
+        self.txt_filter.SetValue("%s pin %s" % (info["ref"], info["pin"]))
+
+    def _on_reset(self, evt):
+        rows = self._selected_rows()
+        for r in rows:
+            self.owner.overrides.clear(r["key"])
+        self.owner.save_overrides()
+        self._after_edit()
+        self.lbl_info.SetLabel("Cleared edits of %d row(s)." % len(rows))
+
+    def _on_netclass(self, evt):
+        targets = [r for r in self.rows if r["kind"] == "net" and r["rec"].matched
+                   and (r["rec"].outer.width_mm or r["rec"].inner.width_mm)]
+        if not targets:
+            self.lbl_info.SetLabel("No nets with a current or width - nothing to apply.")
+            return
+        dlg = BulkNetclassDialog(self, len(targets), self.owner.settings.netclass_prefix)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            inner = dlg.use_inner()
+        finally:
+            dlg.Destroy()
+        board = pcbnew.GetBoard()
+        ok, failed = 0, []
+        for r in targets:
+            layer = r["rec"].inner if inner else r["rec"].outer
+            width = layer.width_mm or (r["rec"].outer.width_mm if inner else r["rec"].inner.width_mm)
+            name = _sanitize_class_name(r["net"], self.owner.settings.netclass_prefix)
+            try:
+                good, msg = create_or_update_netclass(board, name, width, r["net"], sync=False)
+            except Exception as exc:
+                good, msg = False, str(exc)
+            if good:
+                ok += 1
+            else:
+                failed.append("%s: %s" % (r["net"], msg))
+        sync_netclasses(board)
+        try:
+            pcbnew.Refresh()
+        except Exception:
+            pass
+        text = ("%d netclass(es) created/updated. Set the toolbar track width to 'use netclass "
+                "values' and save the board." % ok)
+        if failed:
+            text += " %d failed: %s" % (len(failed), "; ".join(failed[:5]))
+        self.lbl_info.SetLabel(text)
+        self.lbl_info.Wrap(max(300, self.GetClientSize().width - 20))
+        self.Layout()
+
+    def _on_export(self, evt):
+        dlg = wx.FileDialog(self, "Export board overview", wildcard="CSV (*.csv)|*.csv",
+                            defaultFile="trace_widths.csv", style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            path = dlg.GetPath()
+        finally:
+            dlg.Destroy()
+        import csv
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["Item", "Kind", "Net", "Current_A", "Width_External_mm",
+                            "Width_Internal_mm", "Source", "Edited"])
+                for r in self.rows:
+                    rec = r["rec"]
+                    w.writerow([r["label"], r["kind"], r["net"],
+                                "" if rec.current_a is None else rec.current_a,
+                                "" if rec.outer.width_mm is None else rec.outer.width_mm,
+                                "" if rec.inner.width_mm is None else rec.inner.width_mm,
+                                rec.current_source, "yes" if r["edit"] else ""])
+            self.lbl_info.SetLabel("Exported %d row(s) to %s" % (len(self.rows), path))
+        except OSError as exc:
+            self.lbl_info.SetLabel("Export failed: %s" % exc)
+
+
 class TraceWidthWindow(wx.Dialog):
     """Modeless main window: Inspect / Current table / Settings tabs."""
 
@@ -474,6 +869,9 @@ class TraceWidthWindow(wx.Dialog):
         self.settings = self.store.load_settings()
         self.saved_csv_text = self.store.load_csv_text()
         self.tables = cp.parse_table_text(self.saved_csv_text)
+        self.overrides = cp.BoardOverrides()
+        self._board_path = None
+        self._last_auto = None
         self.table_dirty = False
         self.candidates = []
         self.info = None
@@ -484,6 +882,8 @@ class TraceWidthWindow(wx.Dialog):
         root = wx.BoxSizer(wx.VERTICAL)
         self.notebook = wx.Notebook(self)
         self.notebook.AddPage(self._build_inspect_page(self.notebook), "Inspect")
+        self.overview = OverviewPanel(self.notebook, self)
+        self.notebook.AddPage(self.overview, "Board overview")
         self.notebook.AddPage(self._build_table_page(self.notebook), "Current table")
         self.notebook.AddPage(self._build_settings_page(self.notebook), "Settings")
         root.Add(self.notebook, 1, wx.EXPAND | wx.ALL, 6)
@@ -498,7 +898,7 @@ class TraceWidthWindow(wx.Dialog):
         self.SetSizer(root)
         root.Fit(self)
         self.SetMinSize(wx.Size(560, 520))
-        self.SetSize(wx.Size(max(self.GetSize().width, 640), max(self.GetSize().height, 620)))
+        self.SetSize(wx.Size(max(self.GetSize().width, 860), max(self.GetSize().height, 660)))
         self.CentreOnParent()
 
         self.timer = wx.Timer(self)
@@ -507,6 +907,7 @@ class TraceWidthWindow(wx.Dialog):
         self.Bind(wx.EVT_ACTIVATE, self._on_activate)
         btn_close.Bind(wx.EVT_BUTTON, lambda e: self.Close())
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
+        self.notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_page_changed)
 
         self._load_settings_into_controls()
         self.txt_csv.ChangeValue(self.saved_csv_text)
@@ -515,6 +916,26 @@ class TraceWidthWindow(wx.Dialog):
         self._update_timer()
 
     # ------------------------------------------------------------------ helpers
+    def ensure_board_overrides(self, board):
+        """Load the per-board edits when the open board changes."""
+        path = str(board.GetFileName()) if board is not None else ""
+        if path != self._board_path:
+            self._board_path = path
+            self.overrides = self.store.load_overrides(path)
+            self.overview.extra_pins.clear()
+            self._last_auto = None
+
+    def save_overrides(self):
+        try:
+            self.store.save_overrides(self._board_path or "", self.overrides)
+        except OSError as exc:
+            self._set_status("Could not save board edits: %s" % exc, "error")
+
+    def _on_page_changed(self, evt):
+        if self.notebook.GetPage(evt.GetSelection()) is self.overview:
+            self.overview.reload()
+        evt.Skip()
+
     @staticmethod
     def _bold(ctrl, larger=0):
         f = ctrl.GetFont()
@@ -603,6 +1024,12 @@ class TraceWidthWindow(wx.Dialog):
         row1.Add(self.btn_refresh, 0, wx.RIGHT, 10)
         row1.Add(self.chk_follow, 0, wx.ALIGN_CENTER_VERTICAL)
         s.Add(row1, 0, wx.ALL, 6)
+        row_auto = wx.BoxSizer(wx.HORIZONTAL)
+        self.chk_auto = wx.CheckBox(p, label="Auto-set routing width when I click a pad, using:")
+        self.ch_auto_layer = wx.Choice(p, choices=["outer-layer width", "inner-layer width"])
+        row_auto.Add(self.chk_auto, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        row_auto.Add(self.ch_auto_layer, 0, wx.ALIGN_CENTER_VERTICAL)
+        s.Add(row_auto, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
         row2 = wx.WrapSizer(wx.HORIZONTAL)
         self.btn_apply_outer = wx.Button(p, label="Route with outer width")
         self.btn_apply_inner = wx.Button(p, label="Route with inner width")
@@ -618,6 +1045,8 @@ class TraceWidthWindow(wx.Dialog):
         self.txt_manual.Bind(wx.EVT_TEXT, lambda e: self.chk_manual.GetValue() and self.recompute())
         self.btn_refresh.Bind(wx.EVT_BUTTON, lambda e: self.refresh_from_selection(force=True))
         self.chk_follow.Bind(wx.EVT_CHECKBOX, self._on_follow_toggle)
+        self.chk_auto.Bind(wx.EVT_CHECKBOX, self._on_auto_toggle)
+        self.ch_auto_layer.Bind(wx.EVT_CHOICE, self._on_auto_toggle)
         self.btn_apply_outer.Bind(wx.EVT_BUTTON, lambda e: self._apply_width("outer"))
         self.btn_apply_inner.Bind(wx.EVT_BUTTON, lambda e: self._apply_width("inner"))
         self.btn_netclass.Bind(wx.EVT_BUTTON, self._on_netclass)
@@ -722,11 +1151,14 @@ class TraceWidthWindow(wx.Dialog):
         except Exception:
             self._set_status("Could not read the selection:\n" + traceback.format_exc(limit=3), "error")
             return
+        self.ensure_board_overrides(board)
         self._sel_sig = selection_signature(board)
         previous = self.info["uuid"] if self.info else None
         self.candidates = candidates
         self._fill_candidates(previous)
         self._set_status(msg, level)
+        if len(candidates) == 1:
+            self._auto_apply()
 
     def _fill_candidates(self, keep_uuid=None):
         labels = []
@@ -779,8 +1211,10 @@ class TraceWidthWindow(wx.Dialog):
             self.rec = None
         else:
             i = self.info or {"ref": "", "pin": "", "net": ""}
+            edit = self.overrides.for_item(i["ref"], i["pin"], i["net"])
             self.rec = cp.compute_recommendation(self.tables, self.settings, ref=i["ref"],
-                                                 pin=i["pin"], net=i["net"], manual_current=manual)
+                                                 pin=i["pin"], net=i["net"], manual_current=manual,
+                                                 edit=edit)
         self._show_recommendation()
 
     def _show_recommendation(self):
@@ -869,6 +1303,40 @@ class TraceWidthWindow(wx.Dialog):
         self._set_status("Summary copied to the clipboard." if copy_to_clipboard(text)
                          else "Clipboard is not available.", "ok")
 
+    # ------------------------------------------------------------------ auto apply
+    def _on_auto_toggle(self, evt):
+        self.settings.auto_apply = self.chk_auto.GetValue()
+        self.settings.auto_layer = "inner" if self.ch_auto_layer.GetSelection() == 1 else "outer"
+        if self.settings.auto_apply and not self.chk_follow.GetValue():
+            self.chk_follow.SetValue(True)          # auto-set needs selection following
+            self.settings.auto_follow = True
+            self._update_timer()
+        self.save_settings()
+        self._last_auto = None
+        if self.settings.auto_apply:
+            self._auto_apply()
+
+    def _auto_apply(self):
+        """Set the routing width for the single selected pad (once per pad/width)."""
+        if not self.settings.auto_apply or self.rec is None or self.info is None:
+            return
+        layer = self.rec.inner if self.settings.auto_layer == "inner" else self.rec.outer
+        if layer.width_mm is None:
+            return
+        token = (self.info["uuid"], layer.width_mm)
+        if token == self._last_auto:
+            return
+        board = pcbnew.GetBoard()
+        if board is None:
+            return
+        try:
+            msg = set_routing_track_width(board, layer.width_mm, quiet=True)
+            self._last_auto = token
+            label = ("%s.%s" % (self.info["ref"], self.info["pin"])) if self.info["ref"] else self.info["net"]
+            self._set_status("Auto: %s (%s) - %s" % (label, self.info["net"], msg), "ok")
+        except Exception:
+            self._set_status("Auto-set failed:\n" + traceback.format_exc(limit=2), "error")
+
     # ------------------------------------------------------------------ follow mode
     def _update_timer(self):
         if self.chk_follow.GetValue():
@@ -879,7 +1347,10 @@ class TraceWidthWindow(wx.Dialog):
 
     def _on_follow_toggle(self, evt):
         self.settings.auto_follow = self.chk_follow.GetValue()
-        self._save_settings()
+        if not self.settings.auto_follow and self.chk_auto.GetValue():
+            self.chk_auto.SetValue(False)           # auto-set cannot work without following
+            self.settings.auto_apply = False
+        self.save_settings()
         self._update_timer()
 
     def _on_timer(self, evt):
@@ -930,6 +1401,8 @@ class TraceWidthWindow(wx.Dialog):
         self.tables = cp.parse_table_text(text)
         self._show_table_report()
         self.recompute()
+        if self.overview.rows:
+            self.overview.recompute_all()
 
     def _on_validate(self, evt):
         self._use_text(self.txt_csv.GetValue())
@@ -972,7 +1445,7 @@ class TraceWidthWindow(wx.Dialog):
             wx.MessageBox("Could not read %s:\n%s" % (path, exc), PLUGIN_NAME, wx.OK | wx.ICON_ERROR, self)
             return
         self.settings.last_import_dir = os.path.dirname(path)
-        self._save_settings()
+        self.save_settings()
         self.txt_csv.ChangeValue(text)
         self.table_dirty = True
         self._use_text(text)
@@ -1012,7 +1485,9 @@ class TraceWidthWindow(wx.Dialog):
             self.sp_round.SetValue(s.round_step_mm)
             self.ch_interp.SetSelection(1 if s.interpolation == "step_up" else 0)
             self.txt_prefix.ChangeValue(s.netclass_prefix)
-            self.chk_follow.SetValue(s.auto_follow)
+            self.chk_follow.SetValue(s.auto_follow or s.auto_apply)
+            self.chk_auto.SetValue(s.auto_apply)
+            self.ch_auto_layer.SetSelection(1 if s.auto_layer == "inner" else 0)
         finally:
             self._loading = False
 
@@ -1029,10 +1504,12 @@ class TraceWidthWindow(wx.Dialog):
         s.round_step_mm = self.sp_round.GetValue()
         s.interpolation = "step_up" if self.ch_interp.GetSelection() == 1 else "linear"
         s.netclass_prefix = self.txt_prefix.GetValue()
-        self._save_settings()
+        self.save_settings()
         self.recompute()
+        if self.overview.rows:
+            self.overview.recompute_all()
 
-    def _save_settings(self):
+    def save_settings(self):
         try:
             self.store.save_settings(self.settings)
         except OSError as exc:
@@ -1042,9 +1519,11 @@ class TraceWidthWindow(wx.Dialog):
         keep_dir = self.settings.last_import_dir
         self.settings = cp.Settings(last_import_dir=keep_dir)
         self._load_settings_into_controls()
-        self._save_settings()
+        self.save_settings()
         self._update_timer()
         self.recompute()
+        if self.overview.rows:
+            self.overview.recompute_all()
 
     # ------------------------------------------------------------------ lifetime
     def _on_close(self, evt):

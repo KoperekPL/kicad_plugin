@@ -24,16 +24,32 @@ If the plugin does not appear, open *Preferences → PCB Editor → Plugins → 
 
 ## Usage
 
-1. In the PCB Editor, turn on **Pads** in the Selection Filter, then click a pad. You can also select one footprint (and pick the pad from a list) or a track (it then matches by net).
-2. Click the toolbar icon or use *Tools → External Plugins → Trace Width from CSV*.
-3. On the **Current table** tab: *Import CSV file…* (saved automatically if there are no errors), or paste text and press *Save table*. *Load example* loads `sample_table.csv`.
-4. On the **Inspect** tab you see the component, pin, net, matched current, and the outer/inner widths with the method used.
-5. *Route with outer/inner width*: the width is added to the board's predefined track widths and made active. Press **X** to route. Save the board to keep it.
-6. *Create / set netclass…*: creates or updates a netclass with that track width and assigns the net by an exact-name pattern.
+The window is modeless. Keep it open next to the PCB Editor; it follows what you click.
 
-On KiCad 7/8 the net is assigned through label assignments, which can be replaced by *Update PCB from Schematic*. If assignment fails, the manual steps are copied to your clipboard.
+### Quick start
 
-When you click empty space, the last result stays visible so you can start routing.
+1. Turn on **Pads** in the PCB Editor's Selection Filter.
+2. Click the toolbar icon (or *Tools → External Plugins → Trace Width from CSV*).
+3. On the **Current table** tab, use *Import CSV file…* or paste the table and press *Save table*.
+
+### Three ways to route with the right width
+
+**A) Netclasses for every net (recommended for power nets).** On the **Board overview** tab, press *Apply all as netclasses…*. Each net with a current gets a netclass `TW_<net>` with its width. Set the toolbar track width to *use netclass values*: KiCad then picks the right width whenever you press **X** on such a net, even with the plugin closed. Save the board afterwards. Running it again after changes only updates the widths.
+
+**B) Auto-set on click.** On the **Inspect** tab, tick *Auto-set routing width when I click a pad* and choose the outer or inner width. Every pad you click sets the routing width; press **X**. Only the plugin's last width is kept in the predefined list, so your own widths stay untouched. This also covers pin-specific currents, which netclasses can't express. It needs the window to stay open.
+
+**C) Manually.** Use *Route with outer/inner width* on Inspect, or double-click a row in Board overview.
+
+### Board overview tab
+
+Lists every net on the board, plus rows for pin-specific (`Ref,Pin`) and all-pins (`Ref,*`) entries, with current, outer/inner width and how each value was obtained.
+
+* **Edit** *Current*, *Outer* or *Inner* directly in the table. Edited cells turn yellow; clearing a cell returns to the CSV value. Edits are saved per board and take priority over the CSV table.
+* *Only items with a current / width* hides nets you haven't specified. Untick it to see and fill in every net.
+* *Add selected pad as row* adds a pad that needs its own current.
+* *Export CSV…* writes the whole list, e.g. for documentation.
+
+Priority for the current: manual override (Inspect) > edit in Board overview > CSV. For the width: edit > CSV width column > lookup table > IPC-2221.
 
 ## CSV formats
 
@@ -67,7 +83,7 @@ Current_A,Width_External_mm,Width_Internal_mm,Copper_oz,Temp_Rise_C   # 3) looku
 
 The minimum width and round-up step are then applied. A current safety factor multiplies the CSV current.
 
-Settings and the table are stored in KiCad's user settings folder, under `trace_width_from_csv/` (e.g. `~/.config/kicad/10.0/trace_width_from_csv/` on Linux).
+Settings, the table and the per-board edits (`board_overrides.json`) are stored in KiCad's user settings folder, under `trace_width_from_csv/` (e.g. `~/.config/kicad/10.0/trace_width_from_csv/` on Linux).
 
 **Engineering note:** IPC-2221 is conservative, especially for inner layers, and its charts end at 35 A. For high-current boards, use IPC-2152 data in your lookup table and/or a thermal simulation, and consider pours, thicker copper or busbars.
 

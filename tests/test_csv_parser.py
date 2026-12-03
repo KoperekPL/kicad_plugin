@@ -162,6 +162,51 @@ class WidthTests(unittest.TestCase):
         self.assertIn("Inner", rec.summary_text("X1", "", "1", "SIG"))
 
 
+class BoardEditTests(unittest.TestCase):
+    def setUp(self):
+        self.ts = cp.parse_table_text(cp.read_text_file(SAMPLE))
+        self.s = cp.Settings()
+
+    def test_edit_current_and_width(self):
+        ov = cp.BoardOverrides()
+        ov.set_field(ov.key_net("+12V"), "current_a", 5)               # CSV says 3 A
+        rec = cp.compute_recommendation(self.ts, self.s, net="+12V", edit=ov.for_item(net="+12V"))
+        self.assertEqual(rec.current_a, 5)
+        self.assertEqual(rec.current_source, "edited in Board overview")
+        self.assertAlmostEqual(rec.outer.width_mm, 2.80)                # 5 A table row
+        ov.set_field(ov.key_net("+12V"), "outer_mm", 3.3)
+        rec = cp.compute_recommendation(self.ts, self.s, net="+12V", edit=ov.for_item(net="+12V"))
+        self.assertEqual(rec.outer.width_mm, 3.3)
+        self.assertIn("edited", rec.outer.method)
+        ov.set_field(ov.key_net("+12V"), "current_a", None)
+        ov.set_field(ov.key_net("+12V"), "outer_mm", None)
+        self.assertEqual(ov.items, {})                                 # empty edits removed
+
+    def test_edit_net_without_csv_entry_and_priority(self):
+        ov = cp.BoardOverrides()
+        ov.set_field(ov.key_net("/sheet/VBAT"), "current_a", 2)
+        ov.set_field(ov.key_pin("j9", "1"), "inner_mm", 4.0)
+        m = ov.for_item("J9", "1", "/sheet/VBAT")
+        self.assertEqual((m.current_a, m.inner_mm), (2, 4.0))          # pin + net merged
+        rec = cp.compute_recommendation(self.ts, self.s, "J9", "1", "/sheet/VBAT", edit=m)
+        self.assertTrue(rec.matched)
+        self.assertEqual(rec.inner.width_mm, 4.0)
+        rec = cp.compute_recommendation(self.ts, self.s, "J9", "1", "/sheet/VBAT", manual_current=1, edit=m)
+        self.assertEqual(rec.current_source, "manual entry")
+
+    def test_overrides_persist_per_board(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = cp.Store(d)
+            a, b = os.path.join(d, "a.kicad_pcb"), os.path.join(d, "b.kicad_pcb")
+            ov = cp.BoardOverrides()
+            ov.set_field(ov.key_net("GND"), "current_a", 30)
+            st.save_overrides(a, ov)
+            st.save_overrides(b, cp.BoardOverrides())
+            self.assertEqual(st.load_overrides(a).get("net:GND").current_a, 30)
+            self.assertEqual(st.load_overrides(b).items, {})
+            self.assertEqual(st.load_overrides("").items, {})
+
+
 class StoreTests(unittest.TestCase):
     def test_roundtrip_and_corrupt_settings(self):
         with tempfile.TemporaryDirectory() as d:

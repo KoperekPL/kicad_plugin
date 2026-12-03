@@ -2,7 +2,7 @@
   "$schema": "https://go.kicad.org/pcm/schemas/v1",
   "name": "Trace Width from CSV",
   "description": "Recommended trace width for the selected pad or net, from your CSV current table (IPC-2221 fallback).",
-  "description_full": "Select a pad in the PCB Editor and get the recommended trace width for outer and inner layers.\n\nCurrents come from a CSV table you import or paste (per Ref+Pin or per Net, wildcards allowed). Widths come from your own current-to-width lookup table (linear interpolation, copper weight and temperature rise aware) or from the IPC-2221 formula when the table does not cover the case.\n\nOne click sets the routing track width (press X to route) or creates a netclass for the net. Modeless window that follows the PCB selection. Comma/semicolon/TAB CSV, decimal commas and UTF-8 BOM supported. Works on Windows, macOS and Linux with KiCad 7, 8, 9 and 10 (SWIG plugin API).",
+  "description_full": "Select a pad in the PCB Editor and get the recommended trace width for outer and inner layers.\n\nCurrents come from a CSV table you import or paste (per Ref+Pin or per Net, wildcards allowed). Widths come from your own current-to-width lookup table (linear interpolation, copper weight and temperature rise aware) or from the IPC-2221 formula when the table does not cover the case.\n\nA Board overview lists every net with its computed widths (editable, stored per board) and can apply them all as netclasses. Optional auto-set of the routing width when you click a pad. Modeless window that follows the PCB selection. Comma/semicolon/TAB CSV, decimal commas and UTF-8 BOM supported. Works on Windows, macOS and Linux with KiCad 7, 8, 9 and 10 (SWIG plugin API).",
   "identifier": "com.github.koperekpl.trace-width-from-csv",
   "type": "plugin",
   "author": {
@@ -18,7 +18,7 @@
   "tags": ["pcbnew", "routing", "trace-width", "current", "ipc-2221", "csv"],
   "versions": [
     {
-      "version": "1.0.0",
+      "version": "1.1.0",
       "status": "stable",
       "kicad_version": "7.0"
     }

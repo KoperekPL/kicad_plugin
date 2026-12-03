@@ -653,6 +653,9 @@ class Settings:
     auto_follow: bool = True
     netclass_prefix: str = "TW_"
     last_import_dir: str = ""
+    auto_apply: bool = False               # set routing width when a pad is selected
+    auto_layer: str = "outer"              # "outer" | "inner" width used by auto_apply
+    overview_only_matched: bool = True     # Board overview: hide nets without current
 
     _LIMITS = {
         "copper_oz_outer": (0.1, 10.0), "copper_oz_inner": (0.1, 10.0),
@@ -690,6 +693,8 @@ class Settings:
             setattr(self, name, min(max(v, lo), hi))
         if self.interpolation not in ("linear", "step_up"):
             self.interpolation = "linear"
+        if self.auto_layer not in ("outer", "inner"):
+            self.auto_layer = "outer"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -739,9 +744,9 @@ class Recommendation:
 
 
 def _layer_width(tables: TableSet, settings: Settings, design_current: Optional[float],
-                 external: bool, override: Optional[float], line: int) -> LayerResult:
+                 external: bool, override: Optional[float], override_label: str) -> LayerResult:
     if override is not None:
-        return LayerResult(round(override, 6), "CSV width override (line %d)" % line)
+        return LayerResult(round(override, 6), override_label)
     if design_current is None:
         return LayerResult(None, "no current and no width for this layer")
     if design_current <= 0:
@@ -762,28 +767,48 @@ def _layer_width(tables: TableSet, settings: Settings, design_current: Optional[
 
 
 def compute_recommendation(tables: TableSet, settings: Settings, ref: str = "", pin: str = "",
-                           net: str = "", manual_current: Optional[float] = None) -> Recommendation:
-    """Full pipeline: match current -> apply factor -> width per layer."""
+                           net: str = "", manual_current: Optional[float] = None,
+                           edit: Optional["Override"] = None) -> Recommendation:
+    """Full pipeline: match current -> apply board edits -> factor -> width per layer.
+
+    Priority for the current: manual entry > board edit (overview table) > CSV.
+    Priority for widths:     board edit > CSV width override > lookup > IPC-2221.
+    """
     notes: List[str] = []
     match = find_current(tables, ref, pin, net)
+    current: Optional[float] = None
+    source = ""
     ext_override = int_override = None
-    line = 0
-    if manual_current is not None:
-        current, source = manual_current, "manual entry"
-        if match:
-            notes.append("CSV entry %s (line %d) ignored - manual current is set"
-                         % (match.entry.label, match.entry.line))
-    elif match:
+    ext_label = int_label = ""
+    if match:
         e = match.entry
         current = e.current_a
         source = "%s: %s (line %d)" % (match.source, e.label, e.line)
-        ext_override, int_override, line = e.width_ext_mm, e.width_int_mm, e.line
+        if e.width_ext_mm is not None:
+            ext_override, ext_label = e.width_ext_mm, "CSV width override (line %d)" % e.line
+        if e.width_int_mm is not None:
+            int_override, int_label = e.width_int_mm, "CSV width override (line %d)" % e.line
         if e.note:
             notes.append(e.note)
-    else:
-        msg = "no entry for this pin/net in the CSV table"
-        return Recommendation(None, None, msg, LayerResult(None, "-"), LayerResult(None, "-"),
-                              ["Add the Ref+Pin or Net to the current table, or enter a manual current."])
+    if edit is not None:
+        if edit.current_a is not None:
+            if match and match.entry.current_a is not None:
+                notes.append("CSV current %g A replaced by edited value" % match.entry.current_a)
+            current, source = edit.current_a, "edited in Board overview"
+        if edit.outer_mm is not None:
+            ext_override, ext_label = edit.outer_mm, "edited in Board overview"
+        if edit.inner_mm is not None:
+            int_override, int_label = edit.inner_mm, "edited in Board overview"
+    if manual_current is not None:
+        if current is not None:
+            notes.append("%s ignored - manual current is set" % source)
+        current, source = manual_current, "manual entry"
+
+    if current is None and ext_override is None and int_override is None:
+        return Recommendation(None, None, "no entry for this pin/net in the CSV table",
+                              LayerResult(None, "-"), LayerResult(None, "-"),
+                              ["Add the Ref+Pin or Net to the current table, enter a current in "
+                               "the Board overview, or set a manual current."])
 
     design = None
     if current is not None:
@@ -793,9 +818,99 @@ def compute_recommendation(tables: TableSet, settings: Settings, ref: str = "", 
         if design > IPC2221_MAX_CURRENT_A:
             notes.append("%g A exceeds the IPC-2221 chart range (35 A): verify with IPC-2152 data "
                          "or a thermal simulation, consider copper pours / busbars." % design)
-    outer = _layer_width(tables, settings, design, True, ext_override, line)
-    inner = _layer_width(tables, settings, design, False, int_override, line)
-    return Recommendation(current, design, source, outer, inner, notes, matched=True)
+    outer = _layer_width(tables, settings, design, True, ext_override, ext_label)
+    inner = _layer_width(tables, settings, design, False, int_override, int_label)
+    return Recommendation(current, design, source or "-", outer, inner, notes, matched=True)
+
+
+# ---------------------------------------------------------------------------
+# Board edits (values typed into the Board overview table, stored per board)
+# ---------------------------------------------------------------------------
+@dataclass
+class Override:
+    current_a: Optional[float] = None
+    outer_mm: Optional[float] = None
+    inner_mm: Optional[float] = None
+
+    FIELDS = ("current_a", "outer_mm", "inner_mm")
+
+    def is_empty(self) -> bool:
+        return all(getattr(self, f) is None for f in self.FIELDS)
+
+    def merged_over(self, base: Optional["Override"]) -> "Override":
+        """Fields set here win; missing fields are taken from base."""
+        if base is None:
+            return Override(self.current_a, self.outer_mm, self.inner_mm)
+        return Override(*[getattr(self, f) if getattr(self, f) is not None else getattr(base, f)
+                          for f in self.FIELDS])
+
+
+class BoardOverrides:
+    """Edits keyed by 'net:<NET>', 'ref:<REF>' (all pins) or 'pin:<REF>:<PIN>'."""
+
+    def __init__(self, items: Optional[Dict[str, Override]] = None):
+        self.items: Dict[str, Override] = dict(items or {})
+
+    @staticmethod
+    def key_net(net: str) -> str:
+        return "net:" + _net_key(net)
+
+    @staticmethod
+    def key_ref(ref: str) -> str:
+        return "ref:" + ref.strip().upper()
+
+    @staticmethod
+    def key_pin(ref: str, pin: str) -> str:
+        return "pin:%s:%s" % (ref.strip().upper(), str(pin).strip().upper())
+
+    def get(self, key: str) -> Optional[Override]:
+        return self.items.get(key)
+
+    def set_field(self, key: str, field_name: str, value: Optional[float]) -> None:
+        if field_name not in Override.FIELDS:
+            raise KeyError(field_name)
+        ov = self.items.get(key) or Override()
+        setattr(ov, field_name, value)
+        if ov.is_empty():
+            self.items.pop(key, None)
+        else:
+            self.items[key] = ov
+
+    def clear(self, key: str) -> None:
+        self.items.pop(key, None)
+
+    def for_item(self, ref: str = "", pin: str = "", net: str = "") -> Optional[Override]:
+        """Merged edit for a pad: pin edit > ref (all pins) edit > net edit, per field."""
+        result: Optional[Override] = None
+        for key in ([self.key_net(net)] if net else []) + \
+                   ([self.key_ref(ref)] if ref else []) + \
+                   ([self.key_pin(ref, pin)] if ref and pin else []):
+            ov = self.items.get(key)
+            if ov is not None:
+                result = ov.merged_over(result)
+        return result
+
+    def to_dict(self) -> dict:
+        return {k: {f: getattr(v, f) for f in Override.FIELDS if getattr(v, f) is not None}
+                for k, v in sorted(self.items.items())}
+
+    @classmethod
+    def from_dict(cls, data) -> "BoardOverrides":
+        items: Dict[str, Override] = {}
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if not isinstance(v, dict):
+                    continue
+                ov = Override()
+                for f in Override.FIELDS:
+                    try:
+                        val = v.get(f)
+                        setattr(ov, f, None if val is None else float(val))
+                    except (TypeError, ValueError):
+                        pass
+                if not ov.is_empty():
+                    items[str(k)] = ov
+        return cls(items)
 
 
 # ---------------------------------------------------------------------------
@@ -869,6 +984,38 @@ class Store:
             return read_text_file(self.csv_path)
         except (OSError, TableError):
             return ""
+
+    OVERRIDES_NAME = "board_overrides.json"
+
+    @property
+    def overrides_path(self) -> str:
+        return os.path.join(self.directory, self.OVERRIDES_NAME)
+
+    @staticmethod
+    def board_key(board_path: str) -> str:
+        if not board_path:
+            return "<unsaved board>"
+        return os.path.normcase(os.path.abspath(board_path))
+
+    def _load_all_overrides(self) -> dict:
+        try:
+            with open(self.overrides_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def load_overrides(self, board_path: str) -> BoardOverrides:
+        return BoardOverrides.from_dict(self._load_all_overrides().get(self.board_key(board_path)))
+
+    def save_overrides(self, board_path: str, overrides: BoardOverrides) -> None:
+        data = self._load_all_overrides()
+        key = self.board_key(board_path)
+        if overrides.items:
+            data[key] = overrides.to_dict()
+        else:
+            data.pop(key, None)
+        _atomic_write(self.overrides_path, json.dumps(data, indent=2, sort_keys=True))
 
     def save_csv_text(self, text: str) -> None:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
