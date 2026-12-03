@@ -1,0 +1,70 @@
+# Builds the KiCad PCM package and publishes it as a GitHub Release.
+#
+# Release a new version:
+#   1. bump "version" in metadata.json (and PLUGIN_VERSION in plugins/plugin.py)
+#   2. git commit -am "Release 1.2.3" && git tag v1.2.3 && git push --follow-tags
+# Every push / PR to main also runs the tests and uploads the zip as a build artifact.
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check plugin version matches metadata.json
+        run: |
+          META=$(python -c "import json;print(json.load(open('metadata.json'))['versions'][0]['version'])")
+          PLUG=$(sed -n 's/^PLUGIN_VERSION = "\(.*\)"/\1/p' plugins/plugin.py)
+          echo "metadata.json: $META   plugin.py: $PLUG"
+          test "$META" = "$PLUG"
+
+      - name: Build PCM package
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            python build_pcm.py --expect-version "$GITHUB_REF_NAME"
+          else
+            python build_pcm.py
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcm-package
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP=$(ls dist/*-pcm.zip)
+          SHA=$(python -c "import json;print(json.load(open('dist/pcm_info.json'))['download_sha256'])")
+          cat > notes.md <<NOTES
+          ## Installation
+          KiCad → **Plugin and Content Manager** → **Install from File…** → \`$(basename "$ZIP")\`
+
+          Supported: KiCad 7.0, 8.0, 9.0 and 10.0 (Windows, macOS, Linux).
+
+          SHA-256: \`$SHA\`
+          NOTES
+          gh release create "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json \
+            --title "Trace Width from CSV $GITHUB_REF_NAME" \
+            --notes-file notes.md --generate-notes --verify-tag \
+          || gh release upload "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json --clobber

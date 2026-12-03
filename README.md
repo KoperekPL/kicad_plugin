@@ -10,7 +10,7 @@ Select a pad in the PCB Editor to see the recommended trace width for outer and 
 
 ## Installation
 
-**Plugin and Content Manager (recommended):** *Tools → Plugin and Content Manager → Install from File…* → choose `trace_width_from_csv-1.0.0-pcm.zip`.
+**Plugin and Content Manager (recommended):** download `trace_width_from_csv-<version>-pcm.zip` from [Releases](https://github.com/KoperekPL/kicad_plugin/releases/latest), then use *Tools → Plugin and Content Manager → Install from File…*.
 
 **Manual:** copy the `plugins/` folder, renamed to `trace_width_from_csv`, into KiCad's scripting plugin folder. Then use *Tools → External Plugins → Refresh Plugins*.
 
@@ -77,5 +77,12 @@ Settings and the table are stored in KiCad's user settings folder, under `trace_
 python -m unittest discover -s tests      # parser / maths tests, no KiCad required
 python build_pcm.py                       # builds the PCM zip into dist/
 ```
+
+### Releasing
+
+GitHub Actions (`.github/workflows/release.yml`) runs the tests on every push. When a `v*` tag is pushed, it builds the PCM zip and publishes it as a GitHub Release:
+
+1. Bump `version` in `metadata.json` and `PLUGIN_VERSION` in `plugins/plugin.py` (the workflow checks that they match).
+2. `git commit -am "Release 1.2.3" && git tag v1.2.3 && git push --follow-tags`
 
 Repository: https://github.com/KoperekPL/kicad_plugin
