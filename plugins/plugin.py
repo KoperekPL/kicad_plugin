@@ -32,7 +32,7 @@ except ImportError:  # allows "import plugin" when the folder is on sys.path
     import csv_parser as cp  # type: ignore
 
 PLUGIN_NAME = "Trace Width from CSV"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 SAMPLE_CSV = os.path.join(PLUGIN_DIR, "sample_table.csv")
 ICON_FILE = os.path.join(PLUGIN_DIR, "icon.png")
@@ -461,6 +461,51 @@ def _sanitize_class_name(net: str, prefix: str) -> str:
 # ===========================================================================
 # UI
 # ===========================================================================
+class SelectionWatcher(wx.EventFilter):
+    """App-wide event filter: after any mouse click / key press anywhere in KiCad
+    (e.g. clicking a pad on the PCB canvas) it schedules a selection check.
+
+    A polling wx.Timer alone is not reliable: on macOS it may not fire while the
+    PCB canvas has focus, so the window only updated after it was clicked.
+    The filter never consumes events (always Event_Skip) and is removed when
+    the window is destroyed.
+    """
+
+    def __init__(self, callback):
+        super().__init__()
+        self._callback = callback
+        self._pending = False
+        self._types = set()
+        for name in ("wxEVT_LEFT_UP", "wxEVT_LEFT_DCLICK", "wxEVT_RIGHT_UP", "wxEVT_MIDDLE_UP",
+                     "wxEVT_KEY_UP", "wxEVT_MOUSEWHEEL"):
+            t = getattr(wx, name, None)
+            if t is not None:
+                self._types.add(t)
+
+    def FilterEvent(self, event):
+        try:
+            if not self._pending and event.GetEventType() in self._types:
+                self._pending = True
+                wx.CallAfter(self._fire)        # runs after KiCad has handled the click
+        except Exception:
+            pass
+        return wx.EventFilter.Event_Skip
+
+    def _fire(self):
+        self._pending = False
+        try:
+            self._callback()
+            wx.CallLater(250, self._late)       # second look, in case the tool was still busy
+        except Exception:
+            pass
+
+    def _late(self):
+        try:
+            self._callback()
+        except Exception:
+            pass
+
+
 class NetclassDialog(wx.Dialog):
     """Asks for the netclass name and which recommended width to use."""
 
@@ -903,6 +948,8 @@ class TraceWidthWindow(wx.Dialog):
 
         self.timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self._on_timer, self.timer)
+        self.watcher = SelectionWatcher(self._check_selection)
+        self._watcher_installed = False
         self.Bind(wx.EVT_CLOSE, self._on_close)
         self.Bind(wx.EVT_ACTIVATE, self._on_activate)
         btn_close.Bind(wx.EVT_BUTTON, lambda e: self.Close())
@@ -1338,7 +1385,19 @@ class TraceWidthWindow(wx.Dialog):
             self._set_status("Auto-set failed:\n" + traceback.format_exc(limit=2), "error")
 
     # ------------------------------------------------------------------ follow mode
+    def _install_watcher(self):
+        if not self._watcher_installed:
+            try:
+                wx.EvtHandler.AddFilter(self.watcher)
+                self._watcher_installed = True
+            except Exception:
+                pass                              # timer-only fallback
+
     def _update_timer(self):
+        if self.chk_follow.GetValue():
+            self._install_watcher()
+        else:
+            self._remove_watcher()
         if self.chk_follow.GetValue():
             fast = getattr(pcbnew, "GetCurrentSelection", None) is not None
             self.timer.Start(self.FOLLOW_INTERVAL_MS if fast else self.FALLBACK_INTERVAL_MS)
@@ -1354,7 +1413,11 @@ class TraceWidthWindow(wx.Dialog):
         self._update_timer()
 
     def _on_timer(self, evt):
-        if not self.IsShown():
+        self._check_selection()
+
+    def _check_selection(self):
+        """Refresh if the PCB selection changed (called by the event filter and the timer)."""
+        if not self or not self.IsShown() or not self.chk_follow.GetValue():
             return
         try:
             board = pcbnew.GetBoard()
@@ -1366,6 +1429,7 @@ class TraceWidthWindow(wx.Dialog):
         except Exception:
             self.timer.Stop()
             self.chk_follow.SetValue(False)
+            self._remove_watcher()
             self._set_status("Auto-follow stopped after an error:\n" + traceback.format_exc(limit=2), "error")
 
     def _on_activate(self, evt):
@@ -1537,7 +1601,16 @@ class TraceWidthWindow(wx.Dialog):
                 evt.Veto()
                 return
         self.timer.Stop()
+        self._remove_watcher()
         self.Destroy()
+
+    def _remove_watcher(self):
+        if getattr(self, "_watcher_installed", False):
+            try:
+                wx.EvtHandler.RemoveFilter(self.watcher)
+            except Exception:
+                pass
+            self._watcher_installed = False
 
     def _on_destroy(self, evt):
         global _WINDOW
@@ -1546,6 +1619,7 @@ class TraceWidthWindow(wx.Dialog):
                 self.timer.Stop()
             except Exception:
                 pass
+            self._remove_watcher()
             _WINDOW = None
         evt.Skip()
 
