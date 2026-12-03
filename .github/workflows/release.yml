@@ -17,6 +17,11 @@ on:
     types: [published]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Attach the package to this existing release (tag name). Leave empty to only build."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -55,9 +60,12 @@ jobs:
           path: dist/*
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        # any release published in the web UI (whatever its tag), a pushed v* tag,
+        # or a manual run with release_tag set
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           ZIP=$(ls dist/*-pcm.zip)
           SHA=$(python -c "import json;print(json.load(open('dist/pcm_info.json'))['download_sha256'])")
@@ -69,12 +77,14 @@ jobs:
 
           SHA-256: \`$SHA\`
           NOTES
-          if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
-            # release made in the web UI: attach files and prepend install notes
-            gh release upload "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json --clobber
-            OLD=$(gh release view "$GITHUB_REF_NAME" --json body -q .body)
-            printf '%s\n\n%s\n' "$(cat notes.md)" "$OLD" > notes_full.md
-            gh release edit "$GITHUB_REF_NAME" --notes-file notes_full.md
+          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
+            # existing release (web UI or manual run): attach files, prepend install notes once
+            gh release upload "$TARGET_TAG" "$ZIP" dist/pcm_info.json --clobber
+            OLD=$(gh release view "$TARGET_TAG" --json body -q .body)
+            if ! grep -q "Install from File" <<<"$OLD"; then
+              printf '%s\n\n%s\n' "$(cat notes.md)" "$OLD" > notes_full.md
+              gh release edit "$TARGET_TAG" --notes-file notes_full.md
+            fi
           else
             gh release create "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json \
               --title "Trace Width from CSV $GITHUB_REF_NAME" \
