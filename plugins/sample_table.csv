@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------------------
+# Trace Width from CSV - example current table
+# ---------------------------------------------------------------------------
+# * Lines starting with # or // are comments; blank lines are ignored.
+# * Delimiter , ; TAB or | is detected automatically. Decimal commas (1,5) work
+#   with ; delimited files (Excel in PL/DE/FR locales).
+# * One file can hold several tables. Each table starts with its own header.
+# * Matching priority: Ref+Pin  >  Ref with Pin "*"  >  exact Net  >  Net pattern
+# * Width columns in the pin/net tables are optional OVERRIDES. If left empty
+#   the width is taken from the lookup table (or IPC-2221 if the lookup table
+#   does not cover the current / copper weight / temperature rise).
+
+# --- 1) Per-pin currents -----------------------------------------------------
+Ref,Pin,Current_A,Note
+J1,1,20,Battery + input (XT60)
+J1,2,20,Battery - input (XT60)
+U3,*,2.5,DC/DC module - every pin
+Q1,D,15,Motor MOSFET drain
+F1,1,20,Main fuse
+
+# --- 2) Per-net currents (wildcards * ? allowed, first match wins) -------------
+Net,Current_A,Width_External_mm,Width_Internal_mm,Note
++48V,25,,,Main bus - above lookup range -> IPC-2221 fallback
+GND,25,,,
+MOTOR_*,18,,,All motor phases
++12V,3,,,
++5V,1.5,,,
+/CAN_H,0.1,0.25,0.25,Fixed width for 120 ohm pair (override)
+/CAN_L,0.1,0.25,0.25,
+
+# --- 3) Current -> trace width lookup ----------------------------------------
+# Values generated with IPC-2221 for dT = 10 C, rounded up to 0.05 mm.
+# Replace them with your own (e.g. IPC-2152 / Saturn PCB Toolkit) numbers.
+# Rows are only used when Copper_oz and Temp_Rise_C match the plugin settings.
+Current_A,Width_External_mm,Width_Internal_mm,Copper_oz,Temp_Rise_C
+0.5,0.15,0.35,1,10
+1,0.35,0.80,1,10
+2,0.80,2.05,1,10
+3,1.40,3.60,1,10
+5,2.80,7.20,1,10
+7.5,4.85,12.60,1,10
+10,7.20,18.75,1,10
+15,12.60,32.75,1,10
+20,18.75,48.70,1,10
+0.5,0.10,0.20,2,10
+1,0.20,0.40,2,10
+2,0.40,1.05,2,10
+3,0.70,1.80,2,10
+5,1.40,3.60,2,10
+7.5,2.45,6.30,2,10
+10,3.60,9.40,2,10
+15,6.30,16.40,2,10
+20,9.40,24.35,2,10
