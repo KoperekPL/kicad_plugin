@@ -83,6 +83,6 @@ python build_pcm.py                       # builds the PCM zip into dist/
 GitHub Actions (`.github/workflows/release.yml`) runs the tests on every push. When a `v*` tag is pushed, it builds the PCM zip and publishes it as a GitHub Release:
 
 1. Bump `version` in `metadata.json` and `PLUGIN_VERSION` in `plugins/plugin.py` (the workflow checks that they match).
-2. `git commit -am "Release 1.2.3" && git tag v1.2.3 && git push --follow-tags`
+2. Commit and push, then either publish a release in the GitHub web UI (*Releases → Draft a new release*, tag `v1.2.3`) or run `git tag v1.2.3 && git push origin v1.2.3`. The workflow builds the zip and attaches it to the release; a release published in the web UI also gets the install notes added.
 
 Repository: https://github.com/KoperekPL/kicad_plugin

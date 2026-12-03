@@ -1,8 +1,11 @@
 # Builds the KiCad PCM package and publishes it as a GitHub Release.
 #
-# Release a new version:
-#   1. bump "version" in metadata.json (and PLUGIN_VERSION in plugins/plugin.py)
-#   2. git commit -am "Release 1.2.3" && git tag v1.2.3 && git push --follow-tags
+# Release a new version (bump "version" in metadata.json and PLUGIN_VERSION in
+# plugins/plugin.py first), then EITHER:
+#   a) GitHub web: Releases > Draft a new release > tag "v1.2.3" > Publish
+#      -> this workflow builds the zip and attaches it to that release, OR
+#   b) git tag v1.2.3 && git push origin v1.2.3
+#      -> this workflow creates the release with the zip.
 # Every push / PR to main also runs the tests and uploads the zip as a build artifact.
 name: Build & Release
 
@@ -10,6 +13,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  release:
+    types: [published]
   pull_request:
   workflow_dispatch:
 
@@ -64,7 +69,15 @@ jobs:
 
           SHA-256: \`$SHA\`
           NOTES
-          gh release create "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json \
-            --title "Trace Width from CSV $GITHUB_REF_NAME" \
-            --notes-file notes.md --generate-notes --verify-tag \
-          || gh release upload "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json --clobber
+          if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
+            # release made in the web UI: attach files and prepend install notes
+            gh release upload "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json --clobber
+            OLD=$(gh release view "$GITHUB_REF_NAME" --json body -q .body)
+            printf '%s\n\n%s\n' "$(cat notes.md)" "$OLD" > notes_full.md
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes_full.md
+          else
+            gh release create "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json \
+              --title "Trace Width from CSV $GITHUB_REF_NAME" \
+              --notes-file notes.md --generate-notes --verify-tag \
+            || gh release upload "$GITHUB_REF_NAME" "$ZIP" dist/pcm_info.json --clobber
+          fi
